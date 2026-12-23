@@ -1,0 +1,126 @@
+name: Temp 95 artifacts
+on:
+  push:
+    branches: [temp/95-toolchain-artifacts]
+  workflow_dispatch:
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+          rustup target add wasm32v1-none --toolchain 1.96.0
+          rustup default 1.96.0
+          cargo --version
+          rustc --version
+
+      - name: Update lockfiles for soroban-sdk 30.1.0
+        run: |
+          set -e
+          for dir in contracts/escrow contracts/escrow/fuzz contracts/releaser-account crates/escrow-interface contracts/examples/escrow-interface examples/payee-callback; do
+            echo "== cargo update in $dir =="
+            (cd "$dir" && cargo update -p soroban-sdk --precise 30.1.0)
+          done
+
+      - name: Run contract test suites
+        run: |
+          set -e
+          cargo test --manifest-path contracts/escrow/Cargo.toml
+          cargo test --manifest-path contracts/releaser-account/Cargo.toml
+          cargo test --manifest-path crates/escrow-interface/Cargo.toml
+          cargo test --manifest-path examples/payee-callback/Cargo.toml
+          cargo test --manifest-path contracts/examples/escrow-interface/Cargo.toml
+          cargo test --manifest-path contracts/escrow/fuzz/Cargo.toml
+
+      - name: Build release WASMs reproducibly
+        run: |
+          set -e
+          repo_root="$PWD"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$repo_root=."
+          export SOURCE_DATE_EPOCH=0
+          (cd contracts/escrow && cargo build --locked --target wasm32v1-none --release)
+          (cd contracts/releaser-account && cargo build --locked --target wasm32v1-none --release)
+          sha256sum contracts/escrow/target/wasm32v1-none/release/docforum_escrow.wasm > wasm-escrow.sha256
+          sha256sum contracts/releaser-account/target/wasm32v1-none/release/*.wasm > wasm-releaser.sha256 || true
+
+      - name: Regenerate contract interface snapshot
+        run: |
+          python3 scripts/check-contract-interface.py > contract-spec-new.json || true
+          python3 scripts/check-contract-interface.py > contract-spec-new.json
+          diff -u contract-spec.json contract-spec-new.json > spec.diff || true
+
+      - name: Install pinned Stellar CLI 30.1.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o /tmp/stellar-cli.tar.gz "https://github.com/stellar/stellar-cli/releases/download/v30.1.0/stellar-cli-30.1.0-x86_64-unknown-linux-gnu.tar.gz"
+          echo '3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b  /tmp/stellar-cli.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/stellar-cli.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/stellar" --version
+
+      - name: Regenerate TypeScript bindings
+        run: |
+          mkdir -p /tmp/escrow-bindings
+          "$HOME/.local/bin/stellar" contract bindings typescript \
+            --wasm contracts/escrow/target/wasm32v1-none/release/docforum_escrow.wasm \
+            --output-dir /tmp/escrow-bindings --overwrite >/dev/null
+          cp /tmp/escrow-bindings/src/index.ts bindings-contract-client.ts
+          diff -u sdk/src/generated/contract-client.ts bindings-contract-client.ts > bindings.diff || true
+
+      - name: Profile public function resources (before baseline check)
+        run: |
+          set -e
+          cd contracts/escrow
+          cargo bench --bench resource_profile -- --out ../../benchmarks/resource-profile.json
+          cd ../..
+          python3 scripts/check-resource-baseline.py > resource-check-before.txt 2>&1 || true
+          cat resource-check-before.txt
+
+      - name: Rewrite resource baseline for the upgraded SDK
+        run: |
+          python3 scripts/update-resource-baseline.py \
+            --note "soroban-sdk 27.0.6 -> 30.1.0 upgrade (issue #95): costs re-measured on the upgraded host; deltas recorded in the PR" \
+            || true
+          cp benchmarks/baseline.json baseline-new.json
+          python3 scripts/check-resource-baseline.py --coverage-only
+
+      - name: Cargo audit against upgraded graph
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/cargo-audit.tar.gz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/cargo-audit.tar.gz' | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cargo-audit.tar.gz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" "$RUNNER_TEMP/bin/"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          (cd contracts/escrow && cargo audit --deny yanked > "$GITHUB_WORKSPACE/audit-strict.txt" 2>&1) || true
+          (cd contracts/escrow && cargo audit --deny yanked --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 > "$GITHUB_WORKSPACE/audit-current.txt" 2>&1) || true
+
+      - name: Collect full diff patch
+        run: git diff > all-changes.patch; git status --porcelain > status.txt
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-artifacts
+          path: |
+            all-changes.patch
+            status.txt
+            bindings-contract-client.ts
+            bindings.diff
+            contract-spec-new.json
+            spec.diff
+            baseline-new.json
+            benchmarks/resource-profile.json
+            resource-check-before.txt
+            audit-strict.txt
+            audit-current.txt
+            wasm-escrow.sha256
+            wasm-releaser.sha256
+          if-no-files-found: warn
